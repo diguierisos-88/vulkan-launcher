@@ -1,0 +1,64 @@
+name: Compilar VulkanCraft
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "*.zip"
+      - ".github/workflows/windows-build.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Baixar arquivos do repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar Vulkan SDK
+        shell: pwsh
+        run: |
+          choco install vulkan-sdk --version=1.4.370 -y --no-progress
+          "VULKAN_SDK=C:\VulkanSDK\1.4.370.0" |
+            Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Extrair projeto
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Path . -Filter "*.zip" |
+            Where-Object { $_.Name -like "VulkanCraft-Projeto-do-Setup*" } |
+            Select-Object -First 1
+
+          if (-not $zip) {
+            throw "ZIP do projeto nao encontrado."
+          }
+
+          Expand-Archive $zip.FullName "$env:RUNNER_TEMP\vk-src" -Force
+
+      - name: Compilar
+        shell: pwsh
+        run: |
+          $src = "$env:RUNNER_TEMP\vk-src\VulkanCraft"
+          cmake -S $src -B "$src\build" -A x64
+          if ($LASTEXITCODE -ne 0) { throw "Falha no CMake." }
+
+          cmake --build "$src\build" --config Release
+          if ($LASTEXITCODE -ne 0) { throw "Falha na compilacao." }
+
+      - name: Preparar ZIP
+        shell: pwsh
+        run: |
+          $src = "$env:RUNNER_TEMP\vk-src\VulkanCraft"
+          New-Item -ItemType Directory -Force saida | Out-Null
+          Copy-Item "$src\build\Release\VulkanCraft.exe" saida\
+          Copy-Item "$src\LICENSE-imgui.txt" saida\
+          Compress-Archive -Path saida\* -DestinationPath VulkanCraft-Windows-x64.zip
+
+      - name: Disponibilizar executavel
+        uses: actions/upload-artifact@v4
+        with:
+          name: VulkanCraft-Windows-x64
+          path: VulkanCraft-Windows-x64.zip
