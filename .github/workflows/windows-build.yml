@@ -47,4 +47,88 @@ jobs:
           }
 
           $sourceRoot = Join-Path $env:RUNNER_TEMP "vulkancraft-source"
-          if (Test-Path $sourceRoot) {
+          Remove-Item $sourceRoot -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $sourceRoot | Out-Null
+          Expand-Archive -LiteralPath $archive -DestinationPath $sourceRoot -Force
+
+          $cmakeFiles = @(Get-ChildItem $sourceRoot -Filter "CMakeLists.txt" -File -Recurse)
+          if ($cmakeFiles.Count -eq 0) {
+            Get-ChildItem $sourceRoot -Recurse |
+              Select-Object -First 100 FullName |
+              Format-Table -AutoSize
+            throw "No CMakeLists.txt exists in the uploaded ZIP."
+          }
+
+          $cmakeFile = $cmakeFiles |
+            Sort-Object { $_.FullName.Length } |
+            Select-Object -First 1
+          $projectRoot = $cmakeFile.Directory.FullName
+          "VK_SOURCE=$projectRoot" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Using CMake project: $projectRoot"
+
+      - name: Configure project
+        shell: pwsh
+        run: |
+          cmake -S "$env:VK_SOURCE" -B "$env:VK_SOURCE\build" -A x64
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake configuration failed."
+          }
+
+      - name: Build Release
+        shell: pwsh
+        run: |
+          cmake --build "$env:VK_SOURCE\build" --config Release --parallel
+          if ($LASTEXITCODE -ne 0) {
+            throw "VulkanCraft compilation failed."
+          }
+
+          $exe = Get-ChildItem "$env:VK_SOURCE\build" -Filter "VulkanCraft.exe" -File -Recurse |
+            Select-Object -First 1
+          if (-not $exe) {
+            Get-ChildItem "$env:VK_SOURCE\build" -Filter "*.exe" -File -Recurse |
+              Select-Object -ExpandProperty FullName
+            throw "VulkanCraft.exe was not found after compilation."
+          }
+          "VK_EXE=$($exe.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Built executable: $($exe.FullName)"
+
+      - name: Create installer without project icon settings
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:GITHUB_WORKSPACE "VulkanCraft-Setup.exe"
+          $exePath = $env:VK_EXE.Replace("\", "\\")
+          $setupPath = $setup.Replace("\", "\\")
+
+          $script = @'
+          OutFile "__SETUP_PATH__"
+          InstallDir "$LOCALAPPDATA\Programs\VulkanCraft"
+          Name "VulkanCraft"
+          RequestExecutionLevel user
+          Page directory
+          Page instfiles
+          UninstPage uninstConfirm
+          UninstPage instfiles
+
+          Section "Install"
+            SetOutPath "$INSTDIR"
+            File /oname=VulkanCraft.exe "__EXE_PATH__"
+            CreateShortcut "$DESKTOP\VulkanCraft.lnk" "$INSTDIR\VulkanCraft.exe"
+            CreateDirectory "$SMPROGRAMS\VulkanCraft"
+            CreateShortcut "$SMPROGRAMS\VulkanCraft\VulkanCraft.lnk" "$INSTDIR\VulkanCraft.exe"
+            WriteUninstaller "$INSTDIR\Uninstall.exe"
+          SectionEnd
+
+          Section "Uninstall"
+            Delete "$DESKTOP\VulkanCraft.lnk"
+            Delete "$SMPROGRAMS\VulkanCraft\VulkanCraft.lnk"
+            RMDir "$SMPROGRAMS\VulkanCraft"
+            Delete "$INSTDIR\VulkanCraft.exe"
+            Delete "$INSTDIR\Uninstall.exe"
+            RMDir "$INSTDIR"
+          SectionEnd
+          '@
+
+          $script = $script.Replace("__SETUP_PATH__", $setupPath)
+          $script = $script.Replace("__EXE_PATH__", $exePath)
+          $nsi = Join-Path $env:RUNNER_TEMP "vulkancraft-installer.nsi"
+          Set-Content -Path $nsi -Value $script -Encoding utf8
