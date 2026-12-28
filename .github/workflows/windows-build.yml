@@ -1,64 +1,92 @@
-name: Compilar VulkanCraft
+name: Build VulkanCraft for Windows
 
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths:
-      - "*.zip"
-      - ".github/workflows/windows-build.yml"
+      - 'VulkanCraft-Projeto-do-Setup.zip'
+      - '.github/workflows/windows-build.yml'
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  build-windows:
     runs-on: windows-2022
-
+    timeout-minutes: 45
     steps:
-      - name: Baixar arquivos do repositorio
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Instalar Vulkan SDK
+      - name: Install build dependencies
         shell: pwsh
         run: |
-          choco install vulkan-sdk --version=1.4.370 -y --no-progress
-          "VULKAN_SDK=C:\VulkanSDK\1.4.370.0" |
-            Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - name: Extrair projeto
-        shell: pwsh
-        run: |
-          $zip = Get-ChildItem -Path . -Filter "*.zip" |
-            Where-Object { $_.Name -like "VulkanCraft-Projeto-do-Setup*" } |
+          choco install vulkan-sdk nsis -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'Chocolatey failed to install Vulkan SDK / NSIS.' }
+          $sdk = Get-ChildItem 'C:\VulkanSDK' -Directory -ErrorAction SilentlyContinue |
+            Sort-Object { [version]$_.Name } -Descending |
             Select-Object -First 1
+          if (-not $sdk) { throw 'Vulkan SDK was not found under C:\VulkanSDK.' }
+          "VULKAN_SDK=$($sdk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "Vulkan SDK: $($sdk.FullName)"
+          cmake --version
+          makensis /VERSION
 
-          if (-not $zip) {
-            throw "ZIP do projeto nao encontrado."
+      - name: Extract launcher source
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:GITHUB_WORKSPACE 'VulkanCraft-Projeto-do-Setup.zip'
+          if (-not (Test-Path $archive)) { throw 'Missing VulkanCraft-Projeto-do-Setup.zip in repository root.' }
+          $sourceRoot = Join-Path $env:RUNNER_TEMP 'vulkancraft-source'
+          Expand-Archive -LiteralPath $archive -DestinationPath $sourceRoot -Force
+          $project = Join-Path $sourceRoot 'VulkanCraft'
+          if (-not (Test-Path (Join-Path $project 'CMakeLists.txt'))) {
+            throw 'ZIP layout is invalid: expected VulkanCraft/CMakeLists.txt.'
+          }
+          "VK_SOURCE=$project" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake -S "$env:VK_SOURCE" -B "$env:VK_SOURCE\build" -A x64
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed.' }
+
+      - name: Compile Release
+        shell: pwsh
+        run: |
+          cmake --build "$env:VK_SOURCE\build" --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw 'VulkanCraft compilation failed.' }
+          $exe = Join-Path $env:VK_SOURCE 'build\Release\VulkanCraft.exe'
+          if (-not (Test-Path $exe)) { throw 'Build finished without producing VulkanCraft.exe.' }
+
+      - name: Create installer
+        shell: pwsh
+        run: |
+          Push-Location $env:VK_SOURCE
+          try {
+            makensis installer.nsi
+            if ($LASTEXITCODE -ne 0) { throw 'NSIS installer creation failed.' }
+          } finally { Pop-Location }
+          if (-not (Test-Path (Join-Path $env:VK_SOURCE 'VulkanCraft-Setup.exe'))) {
+            throw 'VulkanCraft-Setup.exe was not generated.'
           }
 
-          Expand-Archive $zip.FullName "$env:RUNNER_TEMP\vk-src" -Force
-
-      - name: Compilar
+      - name: Package portable version
         shell: pwsh
         run: |
-          $src = "$env:RUNNER_TEMP\vk-src\VulkanCraft"
-          cmake -S $src -B "$src\build" -A x64
-          if ($LASTEXITCODE -ne 0) { throw "Falha no CMake." }
+          $out = Join-Path $env:GITHUB_WORKSPACE 'VulkanCraft-Portable'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item (Join-Path $env:VK_SOURCE 'build\Release\VulkanCraft.exe') $out
+          Copy-Item (Join-Path $env:VK_SOURCE 'LICENSE-imgui.txt') $out
+          Compress-Archive -Path (Join-Path $out '*') -DestinationPath (Join-Path $env:GITHUB_WORKSPACE 'VulkanCraft-Portable.zip') -Force
+          Copy-Item (Join-Path $env:VK_SOURCE 'VulkanCraft-Setup.exe') (Join-Path $env:GITHUB_WORKSPACE 'VulkanCraft-Setup.exe')
 
-          cmake --build "$src\build" --config Release
-          if ($LASTEXITCODE -ne 0) { throw "Falha na compilacao." }
-
-      - name: Preparar ZIP
-        shell: pwsh
-        run: |
-          $src = "$env:RUNNER_TEMP\vk-src\VulkanCraft"
-          New-Item -ItemType Directory -Force saida | Out-Null
-          Copy-Item "$src\build\Release\VulkanCraft.exe" saida\
-          Copy-Item "$src\LICENSE-imgui.txt" saida\
-          Compress-Archive -Path saida\* -DestinationPath VulkanCraft-Windows-x64.zip
-
-      - name: Disponibilizar executavel
+      - name: Upload Windows builds
         uses: actions/upload-artifact@v4
         with:
           name: VulkanCraft-Windows-x64
-          path: VulkanCraft-Windows-x64.zip
+          if-no-files-found: error
+          path: |
+            VulkanCraft-Setup.exe
+            VulkanCraft-Portable.zip
