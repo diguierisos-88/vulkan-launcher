@@ -1,34 +1,34 @@
-            Delete "`$SMPROGRAMS\VulkanCraft\VulkanCraft.lnk"
-            RMDir "`$SMPROGRAMS\VulkanCraft"
-            Delete "`$INSTDIR\$exeName"
-            Delete "`$INSTDIR\Uninstall.exe"
-            RMDir "`$INSTDIR"
-          SectionEnd
-          "@
+          '@
 
-          $generatedNsi = Join-Path $env:RUNNER_TEMP 'vulkancraft-generated-installer.nsi'
-          Set-Content -Path $generatedNsi -Value $nsi -Encoding utf8
-          makensis $generatedNsi
-          if ($LASTEXITCODE -ne 0) { throw 'NSIS installer creation failed.' }
-          if (-not (Test-Path $setup)) { throw 'VulkanCraft-Setup.exe was not generated.' }
+          $script = $script.Replace("__SETUP_PATH__", $setupPath)
+          $script = $script.Replace("__EXE_PATH__", $exePath)
+          $nsi = Join-Path $env:RUNNER_TEMP "vulkancraft-installer.nsi"
+          Set-Content -Path $nsi -Value $script -Encoding utf8
+
+          makensis $nsi
+          if ($LASTEXITCODE -ne 0) {
+            throw "NSIS failed to create the installer."
+          }
+          if (-not (Test-Path $setup)) {
+            throw "VulkanCraft-Setup.exe was not generated."
+          }
 
       - name: Package portable version
         shell: pwsh
         run: |
-          $out = Join-Path $env:GITHUB_WORKSPACE 'VulkanCraft-Portable'
-          if (Test-Path $out) { Remove-Item $out -Recurse -Force }
-          New-Item -ItemType Directory -Force $out | Out-Null
-          Copy-Item -LiteralPath $env:VK_EXE -Destination $out
-
-          $license = Join-Path $env:VK_SOURCE 'LICENSE-imgui.txt'
-          if (Test-Path $license) {
-            Copy-Item -LiteralPath $license -Destination $out
+          $portable = Join-Path $env:GITHUB_WORKSPACE "VulkanCraft-Portable"
+          if (Test-Path $portable) {
+            Remove-Item $portable -Recurse -Force
           }
+          New-Item -ItemType Directory -Path $portable | Out-Null
 
-          Compress-Archive -Path (Join-Path $out '*') `
-            -DestinationPath (Join-Path $env:GITHUB_WORKSPACE 'VulkanCraft-Portable.zip') -Force
+          $exeDirectory = Split-Path $env:VK_EXE -Parent
+          Copy-Item (Join-Path $exeDirectory "*") $portable -Recurse -Force
 
-      - name: Upload Windows builds
+          $portableZip = Join-Path $env:GITHUB_WORKSPACE "VulkanCraft-Portable.zip"
+          Compress-Archive -Path (Join-Path $portable "*") -DestinationPath $portableZip -Force
+
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: VulkanCraft-Windows-x64
