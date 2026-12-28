@@ -1,38 +1,50 @@
-          '@
+name: Build VulkanCraft for Windows
 
-          $script = $script.Replace("__SETUP_PATH__", $setupPath)
-          $script = $script.Replace("__EXE_PATH__", $exePath)
-          $nsi = Join-Path $env:RUNNER_TEMP "vulkancraft-installer.nsi"
-          Set-Content -Path $nsi -Value $script -Encoding utf8
+'on':
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - VulkanCraft-Projeto-do-Setup.zip
+      - .github/workflows/windows-build.yml
 
-          makensis $nsi
-          if ($LASTEXITCODE -ne 0) {
-            throw "NSIS failed to create the installer."
-          }
-          if (-not (Test-Path $setup)) {
-            throw "VulkanCraft-Setup.exe was not generated."
-          }
+permissions:
+  contents: read
 
-      - name: Package portable version
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
         shell: pwsh
         run: |
-          $portable = Join-Path $env:GITHUB_WORKSPACE "VulkanCraft-Portable"
-          if (Test-Path $portable) {
-            Remove-Item $portable -Recurse -Force
+          choco install vulkan-sdk nsis -y --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not install Vulkan SDK and NSIS."
           }
-          New-Item -ItemType Directory -Path $portable | Out-Null
+          $sdk = Get-ChildItem "C:\VulkanSDK" -Directory |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+          if (-not $sdk) {
+            throw "Vulkan SDK was not found."
+          }
+          "VULKAN_SDK=$($sdk.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          cmake --version
+          makensis /VERSION
 
-          $exeDirectory = Split-Path $env:VK_EXE -Parent
-          Copy-Item (Join-Path $exeDirectory "*") $portable -Recurse -Force
+      - name: Extract source and find CMake project
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:GITHUB_WORKSPACE "VulkanCraft-Projeto-do-Setup.zip"
+          if (-not (Test-Path $archive)) {
+            throw "VulkanCraft-Projeto-do-Setup.zip is missing from the repository root."
+          }
 
-          $portableZip = Join-Path $env:GITHUB_WORKSPACE "VulkanCraft-Portable.zip"
-          Compress-Archive -Path (Join-Path $portable "*") -DestinationPath $portableZip -Force
-
-      - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: VulkanCraft-Windows-x64
-          if-no-files-found: error
-          path: |
-            VulkanCraft-Setup.exe
-            VulkanCraft-Portable.zip
+          $sourceRoot = Join-Path $env:RUNNER_TEMP "vulkancraft-source"
+          if (Test-Path $sourceRoot) {
