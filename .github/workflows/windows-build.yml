@@ -1,31 +1,190 @@
-        - name: Create installer
-          shell: pwsh
-          run: |
-            $setup = Join-Path $env:GITHUB_WORKSPACE "VulkanCraft-Setup.exe"
+name: Build VulkanCraft for Windows
 
-            $nsi = Join-Path $env:RUNNER_TEMP "installer.nsi"
+'on':
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'VulkanCraft-Projeto-do-Setup.zip'
+      - '.github/workflows/windows-build.yml'
 
-            @"
-            OutFile "$setup"
-            InstallDir "`$LOCALAPPDATA\Programs\VulkanCraft"
-            Name "VulkanCraft"
-            RequestExecutionLevel user
+permissions:
+  contents: read
 
-            Section "Install"
-              SetOutPath "`$INSTDIR"
-              File "$env:VK_EXE"
-            SectionEnd
-            "@ | Set-Content -Path $nsi -Encoding utf8
+jobs:
+  build-windows:
+    name: Compile and package VulkanCraft
+    runs-on: windows-2022
+    timeout-minutes: 60
 
-            Write-Host "Starting NSIS..."
-            makensis $nsi
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
 
-            if ($LASTEXITCODE -ne 0) {
-              throw "NSIS failed with exit code $LASTEXITCODE"
-            }
+      - name: Install build dependencies
+        shell: pwsh
+        run: |
+          choco install vulkan-sdk nsis -y --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to install Vulkan SDK and NSIS."
+          }
 
-            if (!(Test-Path $setup)) {
-              throw "Installer was not generated."
-            }
+          $sdk = Get-ChildItem "C:\VulkanSDK" -Directory |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
 
-            Write-Host "Installer created: $setup"
+          if (-not $sdk) {
+            throw "Vulkan SDK was not found in C:\VulkanSDK."
+          }
+
+          "VULKAN_SDK=$($sdk.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          cmake --version
+          makensis /VERSION
+
+      - name: Extract source and locate CMake project
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:GITHUB_WORKSPACE "VulkanCraft-Projeto-do-Setup.zip"
+          if (-not (Test-Path $archive)) {
+            throw "Missing VulkanCraft-Projeto-do-Setup.zip in the repository root."
+          }
+
+          $sourceRoot = Join-Path $env:RUNNER_TEMP "vulkancraft-source"
+          Remove-Item $sourceRoot -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $sourceRoot | Out-Null
+          Expand-Archive -LiteralPath $archive -DestinationPath $sourceRoot -Force
+
+          $cmakeFiles = @(Get-ChildItem -Path $sourceRoot -Filter "CMakeLists.txt" -File -Recurse)
+          if ($cmakeFiles.Count -eq 0) {
+            Write-Host "ZIP contents:"
+            Get-ChildItem -Path $sourceRoot -Recurse |
+              Select-Object -First 100 FullName |
+              Format-Table -AutoSize
+            throw "No CMakeLists.txt was found inside the ZIP."
+          }
+
+          $cmakeFile = $cmakeFiles |
+            Sort-Object { $_.FullName.Length } |
+            Select-Object -First 1
+
+          $projectRoot = $cmakeFile.Directory.FullName
+          "VK_SOURCE=$projectRoot" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "CMake project: $projectRoot"
+
+      - name: Configure project
+        shell: pwsh
+        run: |
+          cmake -S "$env:VK_SOURCE" -B "$env:VK_SOURCE\build" -A x64
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake configuration failed."
+          }
+
+      - name: Build Release
+        shell: pwsh
+        run: |
+          cmake --build "$env:VK_SOURCE\build" --config Release --parallel
+          if ($LASTEXITCODE -ne 0) {
+            throw "VulkanCraft compilation failed."
+          }
+
+          $exe = Get-ChildItem -Path "$env:VK_SOURCE\build" -Filter "VulkanCraft.exe" -File -Recurse |
+            Where-Object { $_.FullName -notmatch '\\CMakeFiles\\' } |
+            Select-Object -First 1
+
+          if (-not $exe) {
+            Write-Host "Executables produced by the build:"
+            Get-ChildItem -Path "$env:VK_SOURCE\build" -Filter "*.exe" -File -Recurse |
+              Select-Object -ExpandProperty FullName
+            throw "VulkanCraft.exe was not produced. Check the CMake target name and compiler output."
+          }
+
+          "VK_EXE=$($exe.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Executable created: $($exe.FullName)"
+
+      - name: Stage application files
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:GITHUB_WORKSPACE "VulkanCraft-Portable"
+          Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $stage | Out-Null
+
+          $buildOutput = Split-Path $env:VK_EXE -Parent
+          Copy-Item -Path (Join-Path $buildOutput "*") -Destination $stage -Recurse -Force
+
+          $stagedExe = Join-Path $stage "VulkanCraft.exe"
+          if (-not (Test-Path $stagedExe)) {
+            throw "VulkanCraft.exe is missing from the staging folder."
+          }
+
+          Copy-Item $stagedExe (Join-Path $env:GITHUB_WORKSPACE "VulkanCraft.exe") -Force
+
+          $portableZip = Join-Path $env:GITHUB_WORKSPACE "VulkanCraft-Portable.zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $portableZip -Force
+
+          if (-not (Test-Path $portableZip)) {
+            throw "Portable ZIP was not generated."
+          }
+
+      - name: Create NSIS installer
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:GITHUB_WORKSPACE "VulkanCraft-Setup.exe"
+          $stage = Join-Path $env:GITHUB_WORKSPACE "VulkanCraft-Portable"
+          $stageForNsis = $stage.Replace("\", "\\")
+
+          $script = @'
+          OutFile "__SETUP_PATH__"
+          InstallDir "$LOCALAPPDATA\Programs\VulkanCraft"
+          Name "VulkanCraft"
+          RequestExecutionLevel user
+          Page directory
+          Page instfiles
+          UninstPage uninstConfirm
+          UninstPage instfiles
+
+          Section "Install"
+            SetOutPath "$INSTDIR"
+            File /r "__STAGE_PATH__\*"
+            CreateShortcut "$DESKTOP\VulkanCraft.lnk" "$INSTDIR\VulkanCraft.exe"
+            CreateDirectory "$SMPROGRAMS\VulkanCraft"
+            CreateShortcut "$SMPROGRAMS\VulkanCraft\VulkanCraft.lnk" "$INSTDIR\VulkanCraft.exe"
+            WriteUninstaller "$INSTDIR\Uninstall.exe"
+          SectionEnd
+
+          Section "Uninstall"
+            Delete "$DESKTOP\VulkanCraft.lnk"
+            Delete "$SMPROGRAMS\VulkanCraft\VulkanCraft.lnk"
+            RMDir "$SMPROGRAMS\VulkanCraft"
+            RMDir /r "$INSTDIR"
+          SectionEnd
+          '@
+
+          $script = $script.Replace("__SETUP_PATH__", $setup.Replace("\", "\\"))
+          $script = $script.Replace("__STAGE_PATH__", $stageForNsis)
+
+          $nsi = Join-Path $env:RUNNER_TEMP "vulkancraft-installer.nsi"
+          Set-Content -Path $nsi -Value $script -Encoding utf8
+
+          Write-Host "Running NSIS to create the installer..."
+          makensis $nsi
+          if ($LASTEXITCODE -ne 0) {
+            throw "NSIS failed to create VulkanCraft-Setup.exe."
+          }
+
+          if (-not (Test-Path $setup)) {
+            throw "VulkanCraft-Setup.exe was not generated."
+          }
+
+          Write-Host "Installer created: $setup"
+
+      - name: Upload Windows files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: VulkanCraft-Windows-x64
+          if-no-files-found: warn
+          path: |
+            VulkanCraft.exe
+            VulkanCraft-Setup.exe
+            VulkanCraft-Portable.zip
